@@ -1,6 +1,7 @@
 # ==============================================================================
 # BLS Data Acquisition Script - Final Project Starter
-# Downloads 4 official U.S. Bureau of Labor Statistics (BLS) datasets into data/:
+# Downloads the selected QCEW and OEWS data into data/.
+# Pass --include-timeseries to also download the starter's monthly series.
 #   1. Time Series (CPI, CES, Unemployment, JOLTS): BLS Public API returns JSON
 #      in year chunks/batches -> parsed, combined into one tibble, saved as CSV.
 #   2. QCEW County Wages: BLS Slice API returns per-industry CSVs -> filtered to
@@ -10,7 +11,9 @@
 # Run once locally from the project directory:  Rscript fetch_bls_data.R
 # ==============================================================================
 
+include_timeseries <- "--include-timeseries" %in% commandArgs(trailingOnly = TRUE)
 required_pkgs <- c("httr2", "dplyr", "readr", "readxl", "purrr", "stringr", "tibble")
+if (include_timeseries) required_pkgs <- c(required_pkgs, "jsonlite")
 missing_pkgs <- setdiff(required_pkgs, rownames(installed.packages()))
 if (length(missing_pkgs) > 0) {
   stop(
@@ -25,7 +28,6 @@ suppressPackageStartupMessages({
   library(httr2)
   library(dplyr)
   library(readr)
-  library(readxl)
   library(purrr)
   library(stringr)
   library(tibble)
@@ -124,10 +126,12 @@ fetch_bls_timeseries <- function(series_map, start_year = 2015, end_year = 2025)
     arrange(metric, date)
 }
 
-message("Fetching CPI, CES, Unemployment, and JOLTS time series...")
-ts_df <- fetch_bls_timeseries(series_map, start_year = 2015, end_year = 2025)
-write_csv(ts_df, "data/bls_timeseries.csv")
-message(sprintf("Saved data/bls_timeseries.csv (%d rows)", nrow(ts_df)))
+if (include_timeseries) {
+  message("Fetching CPI, CES, Unemployment, and JOLTS time series...")
+  ts_df <- fetch_bls_timeseries(series_map, start_year = 2015, end_year = 2025)
+  write_csv(ts_df, "data/bls_timeseries.csv")
+  message(sprintf("Saved data/bls_timeseries.csv (%d rows)", nrow(ts_df)))
+}
 
 
 # ==============================================================================
@@ -138,12 +142,12 @@ qcew_industries <- c(
   "10"    = "Total_All_Industries",
   "44_45" = "Retail_Trade",
   "51"    = "Information_Tech_Media",
-  "62"    = "Healthcare_Social_Assistance"
+  "62"    = "Healthcare_Social_Assistance",
+  "52"    = "Finance_Insurance",
+  "54"    = "Professional_Scientific_Tech_Services"
   # Optional additional sectors - uncomment any you want to include:
   # , "31_33" = "Manufacturing"
   # , "72"    = "Accommodation_Food_Services"
-  # , "52"    = "Finance_Insurance"
-  # , "54"    = "Professional_Scientific_Tech_Services"
   # , "21"    = "Mining_Oil_Gas_Extraction"
   # , "23"    = "Construction"
   # , "48_49" = "Transportation_Warehousing"
@@ -151,7 +155,8 @@ qcew_industries <- c(
   # , "71"    = "Arts_Entertainment_Recreation"
 )
 
-fetch_qcew_counties <- function(year = 2024, quarter = "a", industries = qcew_industries) {
+fetch_qcew_counties <- function(year = 2024, quarter = "a", industries = qcew_industries,
+                                include_national = FALSE) {
   qtr_label <- if (tolower(as.character(quarter)) == "a") "Annual" else paste0("Q", quarter)
 
   map(names(industries), function(code) {
@@ -166,7 +171,7 @@ fetch_qcew_counties <- function(year = 2024, quarter = "a", industries = qcew_in
       req_perform()
 
     df <- read_csv(
-      resp_body_string(resp),
+      I(resp_body_string(resp)),
       col_types = cols(
         area_fips       = col_character(),
         industry_code   = col_character(),
@@ -178,13 +183,15 @@ fetch_qcew_counties <- function(year = 2024, quarter = "a", industries = qcew_in
 
     # Raw QCEW industry CSVs mix national (US000), statewide (XX000), MSA, and county
     # rows across ownership types (0 = All, 1-3 = Federal/State/Local Gov, 5 = Private).
-    # Keep county-level rows only so national/state summaries are never double-counted:
+    # Optionally retain US000 for a separate benchmark CSV.
     #   - "10" (Total All Industries): agglvl_code == 70 (County total) & own_code == 0 (All ownerships)
     #   - 2-digit NAICS sectors:       agglvl_code == 74 (County by NAICS sector) & own_code == 5 (Private sector)
     if (code == "10") {
-      df <- df |> filter(agglvl_code == 70, own_code == 0)
+      df <- df |> filter(own_code == 0, agglvl_code == 70 |
+                           (include_national & area_fips == "US000" & agglvl_code == 10))
     } else {
-      df <- df |> filter(agglvl_code == 74, own_code == 5)
+      df <- df |> filter(own_code == 5, agglvl_code == 74 |
+                           (include_national & area_fips == "US000" & agglvl_code == 14))
     }
 
     df |>
@@ -202,9 +209,17 @@ fetch_qcew_counties <- function(year = 2024, quarter = "a", industries = qcew_in
 }
 
 message("Fetching QCEW county-level wages...")
-qcew_df <- fetch_qcew_counties(year = 2024, quarter = "a")
+qcew_rows <- fetch_qcew_counties(year = 2024, quarter = "a", include_national = TRUE)
+qcew_national <- filter(qcew_rows, area_fips == "US000")
+if (!setequal(qcew_national$industry_label, unname(qcew_industries)) ||
+    anyDuplicated(qcew_national$industry_label)) {
+  stop("Expected one published US000 benchmark per QCEW industry.", call. = FALSE)
+}
+qcew_df <- filter(qcew_rows, area_fips != "US000")
 write_csv(qcew_df, "data/bls_qcew_county.csv")
 message(sprintf("Saved data/bls_qcew_county.csv (%d rows)", nrow(qcew_df)))
+write_csv(qcew_national, "data/bls_qcew_national.csv")
+message(sprintf("Saved data/bls_qcew_national.csv (%d rows)", nrow(qcew_national)))
 
 
 # ==============================================================================
@@ -237,7 +252,7 @@ fetch_oews_zip <- function(two_digit_year = "24", geo_suffix = "ma", file_keywor
   }
 
   # Read all columns as text first so BLS '*', '#', '**' markers convert cleanly to NA
-  df <- read_excel(xlsx_path, col_types = "text") |>
+  df <- readxl::read_excel(xlsx_path, col_types = "text") |>
     rename_with(tolower)
 
   numeric_cols <- c(
